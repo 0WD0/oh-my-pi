@@ -478,6 +478,8 @@ export declare class VcsJjWorkspace {
   workingCopyLabel(signal?: unknown | undefined | null): Promise<string | undefined | null>
   /** Status counts. */
   statusSummary(signal?: unknown | undefined | null): Promise<VcsStatusSummary>
+  /** Repository-recorded conflicts in the working-copy commit. */
+  conflictedPaths(files: Array<string>, signal?: unknown | undefined | null): Promise<Array<VcsConflictInfo>>
   /** Render working-copy patch. */
   diffText(files: Array<string>, snapshot: boolean, signal?: unknown | undefined | null): Promise<string>
   /** List changed paths. */
@@ -508,6 +510,8 @@ export declare class VcsRepo {
   headId(signal?: unknown | undefined | null): Promise<string | undefined | null>
   /** Status counts. */
   statusSummary(signal?: unknown | undefined | null): Promise<VcsStatusSummary>
+  /** Repository-recorded conflicts in the working copy. */
+  conflictedPaths(files: Array<string>, signal?: unknown | undefined | null): Promise<Array<VcsConflictInfo>>
   /** Porcelain status. */
   statusPorcelain(options: VcsStatusOptions, signal?: unknown | undefined | null): Promise<string>
   /** Render a patch. */
@@ -2469,6 +2473,19 @@ export interface VcsCommitOptions {
   allowEmpty?: boolean
   amend?: boolean
   files?: Array<string>
+}
+
+/** Metadata for one repository-recorded conflict. */
+export interface VcsConflictInfo {
+  path: string
+  kind: VcsConflictKind
+  markerLength?: number
+}
+
+/** Broad kind of a repository-recorded conflict. */
+export declare enum VcsConflictKind {
+  File = 'file',
+  Other = 'other'
 }
 
 /** Detach copied Git metadata. */

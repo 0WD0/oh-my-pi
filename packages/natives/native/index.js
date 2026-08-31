@@ -177,4 +177,8 @@ export const ProcessStatus = {
 	Running: "running",
 	Exited: "exited",
 };
+export const VcsConflictKind = {
+	File: "file",
+	Other: "other",
+};
 // --- end generated native exports ---

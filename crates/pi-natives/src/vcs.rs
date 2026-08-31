@@ -97,6 +97,22 @@ pub struct VcsStatusSummary {
 	pub unstaged:  u32,
 	pub untracked: u32,
 }
+/// Broad kind of a repository-recorded conflict.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[napi(string_enum)]
+pub enum VcsConflictKind {
+	#[napi(value = "file")]
+	File,
+	#[napi(value = "other")]
+	Other,
+}
+/// Metadata for one repository-recorded conflict.
+#[napi(object)]
+pub struct VcsConflictInfo {
+	pub path:          String,
+	pub kind:          VcsConflictKind,
+	pub marker_length: Option<u32>,
+}
 /// Resolved HEAD state.
 #[napi(object)]
 pub struct VcsHeadState {
@@ -295,6 +311,15 @@ impl From<core::CommitDetails> for VcsCommitDetails {
 impl From<core::NumstatEntry> for VcsNumstatEntry {
 	fn from(v: core::NumstatEntry) -> Self {
 		Self { path: v.path, added: v.added, removed: v.removed }
+	}
+}
+impl From<core::ConflictInfo> for VcsConflictInfo {
+	fn from(v: core::ConflictInfo) -> Self {
+		let kind = match v.kind {
+			core::ConflictKind::File => VcsConflictKind::File,
+			core::ConflictKind::Other => VcsConflictKind::Other,
+		};
+		Self { path: v.path, kind, marker_length: v.marker_length }
 	}
 }
 impl From<core::ShowResult> for VcsShowResult {
@@ -538,6 +563,20 @@ impl VcsRepo {
 	pub fn status_summary(&self, signal: Option<Unknown>) -> Promise<VcsStatusSummary> {
 		repo_blocking("vcs.statusSummary", self.inner.clone(), signal, |repo| {
 			repo.status_summary().map(Into::into)
+		})
+	}
+
+	/// Repository-recorded conflicts in the working copy.
+	#[napi]
+	pub fn conflicted_paths(
+		&self,
+		files: Vec<String>,
+		signal: Option<Unknown>,
+	) -> Promise<Vec<VcsConflictInfo>> {
+		repo_blocking("vcs.conflictedPaths", self.inner.clone(), signal, move |repo| {
+			repo
+				.conflicted_paths(&files)
+				.map(|paths| paths.into_iter().map(Into::into).collect())
 		})
 	}
 
@@ -1413,6 +1452,19 @@ impl VcsJjWorkspace {
 	pub fn status_summary(&self, signal: Option<Unknown>) -> Promise<VcsStatusSummary> {
 		jj_blocking("vcs.jjStatusSummary", self.inner.clone(), signal, |w| {
 			w.status_summary().map(Into::into)
+		})
+	}
+
+	/// Repository-recorded conflicts in the working-copy commit.
+	#[napi]
+	pub fn conflicted_paths(
+		&self,
+		files: Vec<String>,
+		signal: Option<Unknown>,
+	) -> Promise<Vec<VcsConflictInfo>> {
+		jj_blocking("vcs.jjConflictedPaths", self.inner.clone(), signal, move |w| {
+			w.conflicted_paths(&files)
+				.map(|paths| paths.into_iter().map(Into::into).collect())
 		})
 	}
 

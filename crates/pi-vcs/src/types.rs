@@ -15,6 +15,28 @@ pub enum VcsKind {
 	Jj,
 }
 
+/// Broad kind of a recorded VCS conflict.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ConflictKind {
+	/// A conflict whose terms are files or file absence and may be materialized
+	/// as conflict markers in the working copy.
+	File,
+	/// A tree-value conflict (for example file versus directory or symlink)
+	/// which cannot be represented as an editable text marker block.
+	Other,
+}
+
+/// Metadata for one unresolved repository path.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ConflictInfo {
+	/// Worktree-relative path.
+	pub path:          String,
+	/// Whether the conflict can be represented as file contents.
+	pub kind:          ConflictKind,
+	/// Marker length materialized for file conflicts.
+	pub marker_length: Option<u32>,
+}
+
 /// Status counts shown by status displays.
 ///
 /// Jujutsu has no index, so its `staged` is always zero.

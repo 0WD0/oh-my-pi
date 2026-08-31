@@ -128,6 +128,14 @@ impl Repo {
 		}
 	}
 
+	/// List repository-recorded conflicts in the working copy.
+	pub fn conflicted_paths(&self, files: &[String]) -> Result<Vec<ConflictInfo>> {
+		match self {
+			Self::Git(repo) => repo.conflicted_paths(files),
+			Self::Jj(workspace) => workspace.conflicted_paths(files),
+		}
+	}
+
 	/// Render current changes in git porcelain-v1 form.
 	pub fn status_porcelain(&self, options: &StatusOptions) -> Result<String> {
 		match self {
