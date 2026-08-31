@@ -9,14 +9,16 @@ use std::{
 	sync::Arc,
 };
 
+use futures::{StreamExt as _, TryStreamExt as _};
 use jj_lib::{
-	backend::{CommitId, CopyId, TreeValue},
+	backend::CommitId,
 	commit::Commit,
 	config::{ConfigSource, StackedConfig},
 	conflicts::{
 		ConflictMarkerStyle, ConflictMaterializeOptions, MIN_CONFLICT_MARKER_LEN,
 		materialize_tree_value,
 	},
+	copies::{CopyOperation, CopyRecords},
 	default_backend_factories::{default_backend_factories, default_working_copy_factories},
 	diff_presentation::{
 		LineCompareMode,
@@ -53,6 +55,13 @@ struct TreeChange {
 	before:         MergedTreeValue,
 	after:          MergedTreeValue,
 	copy_operation: Option<&'static str>,
+}
+
+#[derive(Debug)]
+struct WorkingCopyDiff {
+	before: MergedTree,
+	after:  MergedTree,
+	copies: CopyRecords,
 }
 
 impl JjWorkspace {
@@ -133,12 +142,10 @@ impl JjWorkspace {
 	pub fn status_summary(&self) -> Result<StatusSummary> {
 		self.with_current_repo("jj status", |workspace, repo| {
 			Box::pin(async move {
-				let Some((before, after)) =
-					working_copy_trees(workspace, repo.as_ref(), "jj status").await?
-				else {
+				let Some(diff) = working_copy_diff(workspace, repo.as_ref(), "jj status").await? else {
 					return Ok(StatusSummary::default());
 				};
-				let changes = collect_changes(&before, &after, &[], "jj status")?;
+				let changes = collect_changes(&diff, &[], "jj status").await?;
 				let mut summary = StatusSummary::default();
 				for change in changes {
 					if change.before.is_absent() {
@@ -210,12 +217,10 @@ impl JjWorkspace {
 		let nul_terminated = options.nul_terminated;
 		self.with_current_repo("jj status", move |workspace, repo| {
 			Box::pin(async move {
-				let Some((before, after)) =
-					working_copy_trees(workspace, repo.as_ref(), "jj status").await?
-				else {
+				let Some(diff) = working_copy_diff(workspace, repo.as_ref(), "jj status").await? else {
 					return Ok(String::new());
 				};
-				let changes = collect_changes(&before, &after, &pathspecs, "jj status")?;
+				let changes = collect_changes(&diff, &pathspecs, "jj status").await?;
 				Ok(render_status_porcelain(&changes, nul_terminated))
 			})
 		})
@@ -226,13 +231,11 @@ impl JjWorkspace {
 		let files = files.to_vec();
 		self.with_repo(snapshot, "jj diff", move |workspace, repo| {
 			Box::pin(async move {
-				let Some((before, after)) =
-					working_copy_trees(workspace, repo.as_ref(), "jj diff").await?
-				else {
+				let Some(diff) = working_copy_diff(workspace, repo.as_ref(), "jj diff").await? else {
 					return Ok(String::new());
 				};
-				let changes = collect_changes(&before, &after, &files, "jj diff")?;
-				render_git_diff(repo.as_ref(), &before, &after, changes).await
+				let changes = collect_changes(&diff, &files, "jj diff").await?;
+				render_git_diff(repo.as_ref(), &diff.before, &diff.after, changes).await
 			})
 		})
 	}
@@ -242,12 +245,11 @@ impl JjWorkspace {
 		let files = files.to_vec();
 		self.with_repo(snapshot, "jj diff", move |workspace, repo| {
 			Box::pin(async move {
-				let Some((before, after)) =
-					working_copy_trees(workspace, repo.as_ref(), "jj diff").await?
-				else {
+				let Some(diff) = working_copy_diff(workspace, repo.as_ref(), "jj diff").await? else {
 					return Ok(Vec::new());
 				};
-				Ok(collect_changes(&before, &after, &files, "jj diff")?
+				Ok(collect_changes(&diff, &files, "jj diff")
+					.await?
 					.into_iter()
 					.map(|change| change.after_path.as_internal_file_string().to_owned())
 					.collect())
@@ -260,13 +262,11 @@ impl JjWorkspace {
 		let files = files.to_vec();
 		self.with_repo(true, "jj diff", move |workspace, repo| {
 			Box::pin(async move {
-				let Some((before, after)) =
-					working_copy_trees(workspace, repo.as_ref(), "jj diff").await?
-				else {
+				let Some(diff) = working_copy_diff(workspace, repo.as_ref(), "jj diff").await? else {
 					return Ok(Vec::new());
 				};
-				let changes = collect_changes(&before, &after, &files, "jj diff")?;
-				render_numstat(repo.as_ref(), &before, &after, changes).await
+				let changes = collect_changes(&diff, &files, "jj diff").await?;
+				render_numstat(repo.as_ref(), &diff.before, &diff.after, changes).await
 			})
 		})
 	}
@@ -648,11 +648,11 @@ async fn snapshot_working_copy(
 	clippy::future_not_send,
 	reason = "driven on a per-call current-thread runtime; `&dyn Repo` is !Send"
 )]
-async fn working_copy_trees(
+async fn working_copy_diff(
 	workspace: &Workspace,
 	repo: &dyn Repo,
 	context: &'static str,
-) -> Result<Option<(MergedTree, MergedTree)>> {
+) -> Result<Option<WorkingCopyDiff>> {
 	let Some(wc_id) = repo.view().get_wc_commit_id(workspace.workspace_name()) else {
 		return Ok(None);
 	};
@@ -661,11 +661,23 @@ async fn working_copy_trees(
 		.get_commit_async(wc_id)
 		.await
 		.map_err(|err| Error::backend(context, err))?;
-	let parent_tree = commit
+	let before = commit
 		.parent_tree(repo)
 		.await
 		.map_err(|err| Error::backend(context, err))?;
-	Ok(Some((parent_tree, commit.tree())))
+	let after = commit.tree();
+	let mut copies = CopyRecords::default();
+	for parent_id in commit.parent_ids() {
+		let records = repo
+			.store()
+			.get_copy_records(None, parent_id, commit.id())
+			.map_err(|err| Error::backend(context, err))?
+			.try_collect::<Vec<_>>()
+			.await
+			.map_err(|err| Error::backend(context, err))?;
+		copies.add_records(records);
+	}
+	Ok(Some(WorkingCopyDiff { before, after, copies }))
 }
 
 fn tree_entries(
@@ -682,76 +694,35 @@ fn tree_entries(
 		.collect()
 }
 
-fn collect_changes(
-	before_tree: &MergedTree,
-	after_tree: &MergedTree,
+async fn collect_changes(
+	diff: &WorkingCopyDiff,
 	files: &[String],
 	context: &'static str,
 ) -> Result<Vec<TreeChange>> {
-	let before = tree_entries(before_tree, context)?;
-	let after = tree_entries(after_tree, context)?;
+	let matcher = EverythingMatcher;
+	let mut entries = diff
+		.before
+		.diff_stream_with_copies(&diff.after, &matcher, &diff.copies);
 	let mut changes = Vec::new();
-	let mut removed: BTreeSet<RepoPathBuf> = before
-		.keys()
-		.filter(|path| !after.contains_key(*path))
-		.cloned()
-		.collect();
-
-	for (path, after_value) in &after {
-		if let Some(before_value) = before.get(path) {
-			if before_value != after_value && path_selected(path, path, files) {
-				changes.push(TreeChange {
-					before_path:    path.clone(),
-					after_path:     path.clone(),
-					before:         before_value.clone(),
-					after:          after_value.clone(),
-					copy_operation: None,
-				});
-			}
+	while let Some(entry) = entries.next().await {
+		let before_path = entry.path.source().to_owned();
+		let after_path = entry.path.target().to_owned();
+		if !path_selected(&before_path, &after_path, files) {
 			continue;
 		}
-
-		let source = non_placeholder_copy_id(after_value).and_then(|copy_id| {
-			before.iter().find_map(|(source_path, source_value)| {
-				(non_placeholder_copy_id(source_value) == Some(copy_id)).then_some(source_path)
-			})
+		let copy_operation = match entry.path.copy_operation() {
+			Some(CopyOperation::Rename) => Some("rename"),
+			Some(CopyOperation::Copy) => Some("copy"),
+			None => None,
+		};
+		let values = entry.values.map_err(|err| Error::backend(context, err))?;
+		changes.push(TreeChange {
+			before_path,
+			after_path,
+			before: values.before,
+			after: values.after,
+			copy_operation,
 		});
-		if let Some(source_path) = source {
-			let operation = if removed.remove(source_path) {
-				"rename"
-			} else {
-				"copy"
-			};
-			if path_selected(source_path, path, files) {
-				changes.push(TreeChange {
-					before_path:    source_path.clone(),
-					after_path:     path.clone(),
-					before:         before[source_path].clone(),
-					after:          after_value.clone(),
-					copy_operation: Some(operation),
-				});
-			}
-		} else if path_selected(path, path, files) {
-			changes.push(TreeChange {
-				before_path:    path.clone(),
-				after_path:     path.clone(),
-				before:         MergedTreeValue::absent(),
-				after:          after_value.clone(),
-				copy_operation: None,
-			});
-		}
-	}
-
-	for path in removed {
-		if path_selected(&path, &path, files) {
-			changes.push(TreeChange {
-				before_path:    path.clone(),
-				after_path:     path.clone(),
-				before:         before[&path].clone(),
-				after:          MergedTreeValue::absent(),
-				copy_operation: None,
-			});
-		}
 	}
 	changes.sort_by(|left, right| left.after_path.cmp(&right.after_path));
 	Ok(changes)
@@ -792,13 +763,6 @@ fn status_code(change: &TreeChange) -> &'static str {
 		_ if change.before.is_absent() => "A ",
 		_ if change.after.is_absent() => "D ",
 		_ => "M ",
-	}
-}
-
-fn non_placeholder_copy_id(value: &MergedTreeValue) -> Option<&CopyId> {
-	match value.as_resolved()? {
-		Some(TreeValue::File { copy_id, .. }) if !copy_id.as_bytes().is_empty() => Some(copy_id),
-		_ => None,
 	}
 }
 

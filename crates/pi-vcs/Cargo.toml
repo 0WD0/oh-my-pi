@@ -10,6 +10,7 @@ repository.workspace = true
 workspace = true
 
 [dependencies]
+futures.workspace = true
 gix.workspace = true
 jj-lib.workspace = true
 thiserror.workspace = true

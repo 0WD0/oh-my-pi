@@ -6308,6 +6308,7 @@ dependencies = [
 name = "pi-vcs"
 version = "18.0.11"
 dependencies = [
+ "futures",
  "gix",
  "jj-lib",
  "libc",
